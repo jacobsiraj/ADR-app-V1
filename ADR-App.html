@@ -1,0 +1,480 @@
+<!doctype html>
+<html lang="sv">
+<head>
+<meta charset="utf-8" />
+<title>ADR-assistent — LQ, 1000-poäng & Samlastning (Prototyp)</title>
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<style>
+  body { font-family: Arial, sans-serif; max-width:1100px; margin:1.4rem auto; padding: .5rem; }
+  h1 { margin-top:0 }
+  input, button, select, textarea { font-size:1rem; padding:.4rem; margin:.25rem 0; width:100%; box-sizing:border-box }
+  .row { display:flex; gap:1rem; flex-wrap:wrap; }
+  .col { flex:1 }
+  .card { background:#f8f8f8; padding:1rem; border-radius:6px; margin-bottom:1rem; }
+  table { border-collapse:collapse; width:100%; }
+  th,td { border:1px solid #ddd; padding:.4rem; text-align:left; }
+  th { background:#eee; }
+  .warn { background:#fff4e5; border-left:4px solid #ffae42; padding:.5rem; margin:.5rem 0; }
+  .error { background:#ffecec; border-left:4px solid #ff6b6b; padding:.5rem; margin:.5rem 0; }
+  .good { background:#e9ffef; border-left:4px solid #29c76f; padding:.5rem; margin:.5rem 0; }
+  small { color:#666 }
+  .spinner { display:inline-block; width:18px; height:18px; border:3px solid #ccc; border-top-color:#333; border-radius:50%; animation:spin 1s linear infinite; vertical-align:middle; margin-left:.5rem;}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  pre { background:#222; color:#eee; padding:.6rem; overflow:auto; }
+</style>
+</head>
+<body>
+<h1>ADR-assistent (Prototyp)</h1>
+<p>Scanna godsdeklaration eller klistra in text — appen extraherar UN-nummer, räknar LQ, 1000-poäng och kollar samlastning.</p>
+
+<div class="card">
+  <h3>1) Läs in deklaration</h3>
+  <div class="row">
+    <div class="col">
+      <label><b>Scanna bild / välj fil (kamera)</b></label>
+      <input id="imageInput" type="file" accept="image/*" />
+      <small>Tar emot foto eller bildfil. OCR körs lokalt i webbläsaren.</small>
+    </div>
+    <div class="col">
+      <label><b>Klistra in deklarationstext (alt för PDF → text)</b></label>
+      <textarea id="textInput" rows="6" placeholder="Klistra in text från godsdeklaration här (eller ladda bild ovan)"></textarea>
+      <button id="processTextBtn">Bearbeta text</button>
+    </div>
+  </div>
+  <p><small>Om du använder kamera/bild klicka filväljaren och välj en bild — OCR startar automatiskt.</small></p>
+  <div id="ocrStatus"></div>
+</div>
+
+<div class="card">
+  <h3>2) Inställningar & Antaganden</h3>
+  <div class="row">
+    <div class="col">
+      <label>Antagen densitet för vätskor (kg per L) — används om endast volym anges</label>
+      <input id="assumedDensity" type="number" value="1.00" step="0.01" />
+    </div>
+    <div class="col">
+      <label>Tröskel för LQ-markering på fordon (kg)</label>
+      <input id="lqVehicleThreshold" type="number" value="8000" />
+    </div>
+    <div class="col">
+      <label>Poänggräns för reducerad mängd</label>
+      <input id="pointsThreshold" type="number" value="1000" />
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <h3>3) Databas & verktyg (förenklad)</h3>
+  <p>Appen använder en inbyggd förenklad Tabell A (du kan expandera senare).</p>
+  <button id="showDbBtn">Visa inbyggd databas (exempel)</button>
+  <div id="dbContainer" style="margin-top:.5rem"></div>
+</div>
+
+<div class="card">
+  <h3>4) Rapport & åtgärder</h3>
+  <div id="report"></div>
+  <button id="downloadReportBtn">Ladda ner rapport (JSON)</button>
+</div>
+
+<hr />
+<h2>Bakomliggande förenklat material (kan ersättas med officiell data)</h2>
+
+<!-- Inbyggd JS nedan -->
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@v4.1.1/dist/tesseract.min.js"></script>
+<script>
+/*
+  ADR-assistent (Prototyp)
+  - OCR (Tesseract.js)
+  - Extrahera UN och mängder (kg/L)
+  - LQ-beslut, 1000-poängsberäkning, samlastningskontroll
+  - Förenklad inbyggd databas (utöka efter behov)
+  - OBS: Prototyp – ersätt/integrera officiell ADR-tabell för produktion
+*/
+
+// ---------------------- Förenklad inbyggd "Table A" ----------------------
+// Kolumner: UN, Name, Class (string), PG, LQ (string, e.g. '1 L' or '5 L' or 'Ej tillämpligt'),
+// Category (transportkategori / för 1000-punktsfaktor), PointFactor (för 1000-poängsberäkning)
+const DB = [
+  {UN:'1090', Name:'ACETONE', Class:'3', PG:'II', LQ:'1 L', Category:'3', PointFactor:1},
+  {UN:'1170', Name:'ETHANOL (ETHYL ALCOHOL)', Class:'3', PG:'II', LQ:'1 L', Category:'3', PointFactor:1},
+  {UN:'1203', Name:'GASOLINE', Class:'3', PG:'II', LQ:'5 L', Category:'3', PointFactor:1},
+  {UN:'1263', Name:'PAINT', Class:'3', PG:'III', LQ:'5 L', Category:'3', PointFactor:1},
+  {UN:'1789', Name:'HYDROCHLORIC ACID', Class:'8', PG:'II', LQ:'1 L', Category:'8', PointFactor:1},
+  {UN:'1824', Name:'SODIUM HYDROXIDE SOLUTION', Class:'8', PG:'II', LQ:'1 L', Category:'8', PointFactor:1},
+  {UN:'1993', Name:'FLAMMABLE LIQUID, N.O.S.', Class:'3', PG:'II/III', LQ:'5 L', Category:'3', PointFactor:1},
+  {UN:'3082', Name:'ENV HAZ SUBSTANCE, LIQUID, N.O.S.', Class:'9', PG:'III', LQ:'5 L', Category:'9', PointFactor:0.1},
+  {UN:'1005', Name:'AMMONIA, ANHYDROUS', Class:'2.3', PG:'-', LQ:'Ej tillämpligt', Category:'2.3', PointFactor:0},
+  {UN:'1017', Name:'CHLORINE', Name:'CHLORINE', Class:'2.3', PG:'-', LQ:'Ej tillämpligt', Category:'2.3', PointFactor:0}
+];
+// Note: PointFactor is simplified. Official ADR has specific point values per entry/category — replace DB with official values for production.
+
+// ---------------------- Förenklad samlastningsmatris ----------------------
+// För prototyp: definierar ogynnsamma kombinationer (klass -> förbjudna klasser).
+// "ALL" betyder att kombination ej är tillåten med andra.
+const SAMLAST_FORBUD = {
+  "1": ["ALL"],
+  "2.3": ["3","4.2","6.1"],  // exempel: klasser som ej bör samlastas med 2.3
+  "3": ["5.1"], // ex: brandfarliga vätskor och oxiderande ej ihop
+  "5.1": ["3","4.1"],
+  "6.1": ["1","3"],
+  // Detta är förenklat — använd Tabell 7.5.2 för riktig implementation.
+};
+
+// ---------------------- Hjälp-funktioner ----------------------
+function parseQuantityToken(token){
+  // token examples: "200 L", "50kg", "0.5 L", "5 l", "100 kg"
+  token = token.replace(',', '.').trim();
+  const re = /([\d]+(?:[.,]\d+)?)\s*(kg|g|l|ml)?/i;
+  const m = token.match(re);
+  if(!m) return null;
+  let value = parseFloat(m[1].replace(',', '.'));
+  const unit = (m[2] || '').toLowerCase();
+  if(unit === 'g') value = value / 1000;
+  if(unit === 'ml') value = value / 1000;
+  // return as {kg, l}
+  if(unit === 'l' || unit === 'ml') return {liters: value, kg: null};
+  return {kg: value, liters: null};
+}
+
+// Extrahera UN och tillhörande mängd från text
+function extractUNsFromText(text){
+  // Normalize
+  const txt = text.replace(/\u00A0/g,' ').replace(/–/g,'-').replace(/\r/g,'\n');
+  const lines = txt.split(/\n/).map(l=>l.trim()).filter(Boolean);
+
+  const results = {}; // UN -> {foundTextLines:[], quantities: [{kg,liter,raw}]}
+  // Pattern for UN: UN 1234 or UN1234 or UN-1234 or UN no. 1234
+  const unRegex = /\bUN[-\s]?0*([0-9]{1,4})\b/i;
+
+  // We'll search each line for UN and also nearby tokens for quantities
+  for(let i=0;i<lines.length;i++){
+    const line = lines[i];
+    const m = line.match(unRegex);
+    if(m){
+      const un = String(parseInt(m[1],10)); // strip leading zeros
+      if(!results[un]) results[un] = {lines:[], quantities:[]};
+      results[un].lines.push(line);
+      // Look for quantity tokens on same line
+      const qtyTokens = line.match(/[\d]+(?:[.,]\d+)?\s*(?:kg|g|l|ml)?/ig) || [];
+      qtyTokens.forEach(qt=>{
+        const q = parseQuantityToken(qt);
+        if(q) results[un].quantities.push(Object.assign(q,{raw:qt}));
+      });
+      // Also inspect next 1-2 lines for quantity
+      for(let j=1;j<=2;j++){
+        if(i+j < lines.length){
+          const l2 = lines[i+j];
+          const qTokens2 = l2.match(/[\d]+(?:[.,]\d+)?\s*(?:kg|g|l|ml)?/ig) || [];
+          qTokens2.forEach(qt=>{
+            const q = parseQuantityToken(qt);
+            if(q) results[un].quantities.push(Object.assign(q,{raw:qt, line:l2}));
+          });
+          // Add line to lines
+          results[un].lines.push(l2);
+        }
+      }
+    }
+  }
+
+  // If no UN prefix found, also try pattern like "1203 GASOLINE" (number at line start)
+  if(Object.keys(results).length === 0){
+    lines.forEach((line,i)=>{
+      const m2 = line.match(/^\s*0*([0-9]{3,4})\b/);
+      if(m2){
+        const un = String(parseInt(m2[1],10));
+        if(!results[un]) results[un] = {lines:[], quantities:[]};
+        results[un].lines.push(line);
+        // look for qty on same/next line
+        const qt = line.match(/[\d]+(?:[.,]\d+)?\s*(?:kg|g|l|ml)?/ig) || [];
+        qt.forEach(qt0=>{
+          const q = parseQuantityToken(qt0);
+          if(q) results[un].quantities.push(Object.assign(q,{raw:qt0}));
+        });
+        if(i+1 < lines.length){
+          const l2 = lines[i+1];
+          const qt2 = l2.match(/[\d]+(?:[.,]\d+)?\s*(?:kg|g|l|ml)?/ig) || [];
+          qt2.forEach(qt0=>{
+            const q = parseQuantityToken(qt0);
+            if(q) results[un].quantities.push(Object.assign(q,{raw:qt0, line:l2}));
+          });
+          results[un].lines.push(l2);
+        }
+      }
+    });
+  }
+
+  return results; // may be empty
+}
+
+function lookupUN(un){
+  return DB.find(r => r.UN === String(un)) || null;
+}
+
+function parseLQValue(lqString){
+  if(!lqString) return null;
+  if(/ej till/i.test(lqString)) return null;
+  const m = lqString.match(/([\d]+(?:[.,]\d+)?)\s*L/i);
+  if(!m) return null;
+  return parseFloat(m[1].replace(',','.'));
+}
+
+// Beräkna poäng (förenklad): poäng = nettomass(kg) * PointFactor
+function computePoints(kg, pointFactor){
+  if(!kg || !pointFactor) return 0;
+  return kg * pointFactor;
+}
+
+// Samlastningskontroll: kontrollera om någon kombination är förbjuden enligt SAMLAST_FORBUD
+function checkSamlastning(unItems){
+  // unItems: array of {UN, Class}
+  const issues = [];
+  // Build array of classes
+  const classes = unItems.map(u => ({UN:u.UN, class:u.Class}));
+  for(let i=0;i<classes.length;i++){
+    for(let j=i+1;j<classes.length;j++){
+      const a = classes[i].class;
+      const b = classes[j].class;
+      // If a has ALL -> forbidden with all
+      if(SAMLAST_FORBUD[a]){
+        if(SAMLAST_FORBUD[a].includes("ALL") || SAMLAST_FORBUD[a].includes(b) ){
+          issues.push({with:classes[j].UN, reason:`UN ${classes[i].UN} (klass ${a}) får ej samlastas med klass ${b}`});
+        }
+      }
+      if(SAMLAST_FORBUD[b]){
+        if(SAMLAST_FORBUD[b].includes("ALL") || SAMLAST_FORBUD[b].includes(a) ){
+          issues.push({with:classes[i].UN, reason:`UN ${classes[j].UN} (klass ${b}) får ej samlastas med klass ${a}`});
+        }
+      }
+    }
+  }
+  return issues;
+}
+
+// ---------------------- UI: OCR + bearbetning ----------------------
+const imageInput = document.getElementById('imageInput');
+const textInput = document.getElementById('textInput');
+const processTextBtn = document.getElementById('processTextBtn');
+const ocrStatus = document.getElementById('ocrStatus');
+const reportDiv = document.getElementById('report');
+const dbContainer = document.getElementById('dbContainer');
+const showDbBtn = document.getElementById('showDbBtn');
+const downloadReportBtn = document.getElementById('downloadReportBtn');
+
+showDbBtn.onclick = () => {
+  let html = `<table><thead><tr><th>UN</th><th>Namn</th><th>Klass</th><th>PG</th><th>LQ</th><th>Poängfaktor</th></tr></thead><tbody>`;
+  DB.forEach(r=>{
+    html += `<tr><td>${r.UN}</td><td>${r.Name}</td><td>${r.Class}</td><td>${r.PG}</td><td>${r.LQ}</td><td>${r.PointFactor}</td></tr>`;
+  });
+  html += `</tbody></table>`;
+  dbContainer.innerHTML = html;
+};
+
+// OCR vid bildval
+imageInput.addEventListener('change', async (e)=>{
+  const f = e.target.files && e.target.files[0];
+  if(!f) return;
+  ocrStatus.innerHTML = `OCR: läser in bild <span class="spinner"></span>`;
+  try {
+    const imgURL = URL.createObjectURL(f);
+    // Tesseract OCR
+    const worker = Tesseract.createWorker({logger: m => {
+      // optional logging: console.log(m);
+    }});
+    await worker.load();
+    await worker.loadLanguage('eng');
+    await worker.initialize('eng');
+    const { data: { text } } = await worker.recognize(imgURL);
+    await worker.terminate();
+    ocrStatus.innerHTML = `<div class="good">OCR klart — extraherad text visas i rutan nedan. Du kan redigera innan bearbetning.</div>`;
+    textInput.value = text;
+  } catch(err){
+    console.error(err);
+    ocrStatus.innerHTML = `<div class="error">OCR fel: ${err.message || err}</div>`;
+  }
+});
+
+// Knapp: bearbeta text
+processTextBtn.addEventListener('click', ()=> {
+  const txt = textInput.value || '';
+  if(!txt.trim()){
+    reportDiv.innerHTML = `<div class="error">Ingen text att bearbeta. Klistra in eller scanna en deklaration.</div>`;
+    return;
+  }
+  // Bearbeta
+  const extracted = extractUNsFromText(txt);
+  if(Object.keys(extracted).length === 0){
+    reportDiv.innerHTML = `<div class="warn">Inga UN-nummer hittades i texten. Kontrollera format (UN 1234 eller radstart '1203 ...').</div><pre>${txt.slice(0,1000)}</pre>`;
+    return;
+  }
+  // Konvertera extraherat till lista för rapportering
+  const items = [];
+  const density = parseFloat(document.getElementById('assumedDensity').value) || 1.0;
+  for(const unKey of Object.keys(extracted)){
+    const info = lookupUN(unKey);
+    const ent = {UN:unKey, foundLines: extracted[unKey].lines.slice(0,4), quantities: extracted[unKey].quantities.slice(0,6)};
+    ent.db = info;
+    // Compute interpreted mass in kg
+    let totalKg = 0;
+    let totalL = 0;
+    if(ent.quantities && ent.quantities.length){
+      ent.quantities.forEach(q=>{
+        if(q.kg != null) totalKg += q.kg;
+        if(q.liters != null) totalL += q.liters;
+      });
+    }
+    // If liters found but not kg, use density
+    if(totalKg === 0 && totalL > 0) totalKg = totalL * density;
+    // set kg even if 0
+    ent.totalKg = totalKg;
+    ent.totalLiters = totalL;
+    // LQ check
+    if(info){
+      const lqValue = parseLQValue(info.LQ); // in liters
+      ent.allowsLQ = (lqValue !== null);
+      ent.LQ_liters = lqValue;
+      // If allows LQ, determine max innerpack mass (kg) per inner package assumption: use liters* density
+      ent.LQ_max_inner_kg = lqValue ? (lqValue * density) : null;
+      // For LQ: ADR also requires kolli ≤ 30 kg brutto to be LQ — we will mention it
+      ent.canBeLQ_based_on_declared = false;
+      if(ent.allowsLQ){
+        // if no quantities declared, leave undefined; else check that each innerförpackning ≤ LQ and kolli ≤30 kg
+        // We can't know innerförpackning count. We'll approximate: if totalKg <= ent.LQ_max_inner_kg => possible as single inner pack
+        if(ent.totalKg > 0){
+          ent.canBeLQ_based_on_declared = (ent.totalKg <= ent.LQ_max_inner_kg) || (ent.totalKg <= 30);
+        }
+      }
+      // 1000-point rule
+      const pf = info.PointFactor || 0;
+      ent.pointFactor = pf;
+      ent.points = computePoints(ent.totalKg, pf);
+    } else {
+      ent.allowsLQ = false;
+      ent.LQ_liters = null;
+      ent.LQ_max_inner_kg = null;
+      ent.pointFactor = 0;
+      ent.points = 0;
+    }
+    items.push(ent);
+  }
+
+  // Summarize totals
+  const totalKgAll = items.reduce((s,it)=> s + (it.totalKg || 0), 0);
+  const totalPoints = items.reduce((s,it)=> s + (it.points || 0), 0);
+  const pointsThreshold = parseFloat(document.getElementById('pointsThreshold').value) || 1000;
+  const lqVehicleThreshold = parseFloat(document.getElementById('lqVehicleThreshold').value) || 8000;
+
+  // Samlastningskontroll using DB classes
+  const classItems = items.map(it => ({UN:it.UN, Class: it.db ? it.db.Class : 'unknown'}));
+  const samlastIssues = checkSamlastning(classItems);
+
+  // Build report HTML
+  let html = `<h3>Automatisk rapport</h3>`;
+  html += `<p><b>Hittade UN-nummer:</b> ${items.map(i=>i.UN).join(', ')}</p>`;
+  html += `<table><thead><tr><th>UN</th><th>Namn (DB)</th><th>Klass</th><th>LQ</th><th>Total kg</th><th>Poängfaktor</th><th>Poäng</th></tr></thead><tbody>`;
+  items.forEach(it=>{
+    html += `<tr>
+      <td>${it.UN}</td>
+      <td>${it.db ? it.db.Name : '<i>Ej i DB</i>'}</td>
+      <td>${it.db ? it.db.Class : '—'}</td>
+      <td>${it.db ? it.db.LQ : '—'}</td>
+      <td>${(it.totalKg||0).toFixed(2)}</td>
+      <td>${(it.pointFactor||0)}</td>
+      <td>${(it.points||0).toFixed(2)}</td>
+    </tr>`;
+  });
+  html += `</tbody></table>`;
+
+  // LQ summary
+  html += `<h4>LQ-bedömning</h4>`;
+  items.forEach(it=>{
+    if(!it.db){
+      html += `<div class="warn">UN ${it.UN}: Ej hittad i inbyggd databas — kan inte avgöra LQ.</div>`;
+      return;
+    }
+    if(!it.allowsLQ){
+      html += `<div class="error">UN ${it.UN} (${it.db.Name}): <b>Ej tillämpligt för LQ</b> enligt tabellen.</div>`;
+    } else {
+      const lqL = it.LQ_liters;
+      const lqKg = it.LQ_max_inner_kg;
+      html += `<div class="good">UN ${it.UN} (${it.db.Name}): LQ tillåten (innerförpackning ≤ ${lqL} L ≈ ${lqKg.toFixed(2)} kg med densitet ${density} kg/L). `;
+      if(it.totalKg > 0){
+        html += `Deklarerad total: ${it.totalKg.toFixed(02)} kg → `;
+        html += it.canBeLQ_based_on_declared ? `<b>Möjlig att hantera som LQ (observera krav på kollivikt ≤30 kg för LQ-kolli)</b>` : `<b>Kan EJ betraktas som LQ med angivna mängder</b>`;
+      } else {
+        html += `Ingen mängd angiven — kontrollera innerförpackningar och kollivikt (≤30 kg).`;
+      }
+      html += `</div>`;
+    }
+  });
+
+  // 1000-poäng bedömning
+  html += `<h4>Reducerad mängd (1000-poängsregel)</h4>`;
+  html += `<p>Totalpoäng för last: <b>${totalPoints.toFixed(2)}</b> (gräns ${pointsThreshold})</p>`;
+  if(totalPoints > pointsThreshold){
+    html += `<div class="error">Totalpoängen överstiger ${pointsThreshold} → krav enligt ADR; skylting/ytterligare åtgärder kan krävas.</div>`;
+  } else {
+    html += `<div class="good">Totalpoängen är under ${pointsThreshold} → reducerad mängd gäller (inga 1000-p-krav).</div>`;
+  }
+
+  // LQ-markering (fordon)
+  html += `<h4>LQ-markering (fordon/enhet)</h4>`;
+  html += `<p>Total bruttovikt (antagen) av LQ-gods: <b>${totalKgAll.toFixed(2)} kg</b> (gräns ${lqVehicleThreshold} kg)</p>`;
+  if(totalKgAll > lqVehicleThreshold){
+    html += `<div class="error">Total LQ-vikt överstiger ${lqVehicleThreshold} kg → LQ-markering/skyltning krävs enligt ADR 3.4.13 (eller nationell implementering).</div>`;
+  } else {
+    html += `<div class="good">Under ${lqVehicleThreshold} kg → ingen LQ-markering behövs enligt standardexempel (kontrollera nationell implementering).</div>`;
+  }
+
+  // Samlastningsvarningar
+  html += `<h4>Samlastningskontroll</h4>`;
+  if(samlastIssues.length === 0){
+    html += `<div class="good">Inga tydliga samlastningskonflikter hittades (enligt förenklad matris).</div>`;
+  } else {
+    html += `<div class="warn"><b>Samlastningsvarningar:</b><ul>`;
+    samlastIssues.forEach(s => { html += `<li>UN ${s.with}: ${s.reason}</li>`; });
+    html += `</ul></div>`;
+  }
+
+  // Rådgivning
+  html += `<h4>Rådgivning / nästa steg</h4>`;
+  html += `<ul>
+    <li>Byt ut den förenklade inbyggda DB mot officiell ADR Tabell A (Part 3) för juridisk säkerhet.</li>
+    <li>Kontrollera innerförpackningsstorlek, kollivikt (≤30 kg) och förpackningsföreskrifter i ADR kap 3.4.</li>
+    <li>Vid samlastningsvarningar: följ Tabell 7.5.2 och tillämpliga separeringskrav.</li>
+  </ul>`;
+
+  reportDiv.innerHTML = html;
+  // Save JSON report for download
+  const fullReport = {items, totalKgAll, totalPoints, samlastIssues, params:{density, lqVehicleThreshold, pointsThreshold}};
+  reportDiv.dataset.reportJson = JSON.stringify(fullReport, null, 2);
+});
+
+// Download report
+downloadReportBtn.addEventListener('click', ()=> {
+  const json = reportDiv.dataset.reportJson;
+  if(!json){
+    alert('Ingen rapport att ladda ner. Generera en rapport först (bearbeta text).');
+    return;
+  }
+  const blob = new Blob([json], {type:'application/json'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'adr_report.json';
+  a.click();
+  URL.revokeObjectURL(url);
+});
+
+// ---------------------- Extra: låt användare klicka på rad i DB för att fylla UN ----------------------
+dbContainer.addEventListener('click', (e)=>{
+  const tr = e.target.closest('tr');
+  if(!tr) return;
+  const td = tr.querySelector('td');
+  if(!td) return;
+  const un = td.textContent.trim();
+  document.getElementById('textInput').value = `UN ${un} ...`; // basic quick-fill
+});
+
+</script>
+</body>
+</html>
